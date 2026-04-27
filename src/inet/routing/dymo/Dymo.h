@@ -99,6 +99,7 @@ class INET_API Dymo : public RoutingProtocolBase, public cListener, public Netfi
     std::multimap<L3Address, Packet *> targetAddressToDelayedPackets;
     std::set<PacketJitterTimer *> packetJitterTimers;
     std::vector<std::pair<L3Address, int>> clientAddressAndPrefixLengthPairs; // 5.3.  Router Clients and Client Networks
+    std::set<L3Address> pendingRrepAckRequests;
 
     //mdt
     // RFC 5444: Cache of processed messages to prevent duplicate forwarding
@@ -186,10 +187,13 @@ class INET_API Dymo : public RoutingProtocolBase, public cListener, public Netfi
     void sendRrep(const Ptr<Rrep>& rrep, IRoute *route);
     void processRrep(Packet *packet, const Ptr<const Rrep>& rrep);
     b computeRrepLength(const Ptr<Rrep>& rrep);
+    void sendRrepAck(const L3Address& nextHop, const NetworkInterface *networkInterface, bool request);
+    void processRrepAck(Packet *packet, const Ptr<const RrepAck>& rrepAck);
 
     // handling RERR packets
     const Ptr<Rerr> createRerr(std::vector<L3Address>& addresses);
     void sendRerr(const Ptr<Rerr>& rerr);
+    void sendRerr(const Ptr<Rerr>& rerr, const NetworkInterface *networkInterface, const L3Address& nextHop);
     void sendRerrForUndeliverablePacket(const L3Address& destination);
     void sendRerrForBrokenLink(const NetworkInterface *networkInterface, const L3Address& nextHop);
     void processRerr(Packet *packet, const Ptr<const Rerr>& rerr);
@@ -200,7 +204,7 @@ class INET_API Dymo : public RoutingProtocolBase, public cListener, public Netfi
     void updateRoutes(Packet *packet, const Ptr<const RteMsg>& rteMsg, const AddressBlock& addressBlock);
     void updateRoute(Packet *packet, const Ptr<const RteMsg>& rteMsg, const AddressBlock& addressBlock, IRoute *route);
     int getLinkCost(const NetworkInterface *networkInterface, DymoMetricType metricType);
-    bool isLoopFree(const Ptr<const RteMsg>& rteMsg, IRoute *route);
+    bool isLoopFree(const Ptr<const RteMsg>& rteMsg, const AddressBlock& addressBlock, IRoute *route);
 
     // handling expunge timer
     void processExpungeTimer();
@@ -247,4 +251,3 @@ class INET_API Dymo : public RoutingProtocolBase, public cListener, public Netfi
 } // namespace inet
 
 #endif
-

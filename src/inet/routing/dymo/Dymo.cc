@@ -22,6 +22,8 @@
 #include "inet/networklayer/ipv4/Ipv4Header_m.h"
 #include "inet/transportlayer/contract/udp/UdpControlInfo.h"
 
+#include <string>
+
 //mdt
 #include "inet/routing/dymo/Dymo_m.h"
 #include "inet/transportlayer/udp/UdpHeader_m.h"
@@ -230,6 +232,24 @@ void Dymo::delayDatagram(Packet *datagram)
     const auto& networkHeader = getNetworkProtocolHeader(datagram);
     EV_INFO << "Queuing datagram: source = " << networkHeader->getSourceAddress() << ", destination = " << networkHeader->getDestinationAddress() << endl;
     const L3Address& target = networkHeader->getDestinationAddress();
+    // Keep the local queue bounded. The old implementation accepted an
+    // unbounded number of waiting datagrams, which makes packet delivery worse
+    // under congestion because discovery can keep accumulating stale packets.
+    int queuedPackets = (int)targetAddressToDelayedPackets.size();
+    int queuedBytes = 0;
+    for (const auto& elem : targetAddressToDelayedPackets)
+        queuedBytes += elem.second->getByteLength();
+    int datagramBytes = datagram->getByteLength();
+    if ((bufferSizePackets >= 0 && queuedPackets >= bufferSizePackets) ||
+        (bufferSizeBytes >= 0 && queuedBytes + datagramBytes > bufferSizeBytes))
+    {
+        EV_INFO << "Dropping queued datagram because the DYMO buffer is full: source = "
+                << networkHeader->getSourceAddress() << ", destination = " << target
+                << ", queuedPackets = " << queuedPackets << ", queuedBytes = " << queuedBytes
+                << ", datagramBytes = " << datagramBytes << endl;
+        dropDelayedDatagram(datagram);
+        return;
+    }
     //mdt
     ASSERT(!target.isUnspecified());
     //
@@ -311,15 +331,16 @@ void Dymo::processRreqWaitRrepTimer(RreqWaitRrepTimer *message)
     EV_DETAIL << "Processing RREQ wait RREP timer" << endl;
     const L3Address& target = message->getTarget();
     if (message->getRetryCount() == discoveryAttemptsMax - 1) {
-        cancelRouteDiscovery(target);
-        /*
-        cancelRreqTimer(target);
-        deleteRreqTimer(target);
-        eraseRreqTimer(target);*/
+        EV_INFO << "RREQ retries exhausted for target = " << target
+                << ", entering holddown while keeping queued datagrams for a later retry" << endl;
+        // The previous implementation called cancelRouteDiscovery() here, which
+        // also flushed the queued datagrams. That made the holddown phase useless
+        // and reduced packet delivery under transient loss, so we only retire the
+        // active timer and preserve the buffered packets.
+        // cancelRouteDiscovery(target); // old behavior dropped queued data too early.
         auto tt = targetAddressToRREQTimer.find(target);
         if (tt != targetAddressToRREQTimer.end()) {
             if (tt->second == message) {
-
                 targetAddressToRREQTimer.erase(tt);
             }
             else {
@@ -399,8 +420,11 @@ void Dymo::processRreqHolddownTimer(RreqHolddownTimer *message)
     EV_DETAIL << "Processing RREQ holddown timer" << endl;
     const L3Address& target = message->getTarget();
     eraseRreqTimer(target);
-    if (hasDelayedDatagrams(target))
+    if (hasDelayedDatagrams(target)) {
+        EV_INFO << "Holddown expired for target = " << target
+                << ", restarting route discovery for buffered datagrams" << endl;
         startRouteDiscovery(target);
+    }
     delete message;
 }
 
@@ -446,6 +470,12 @@ void Dymo::cancelJitterTimerPacket(PacketJitterTimer *msg) {
 void Dymo::processUdpPacket(Packet *packet)
 {
     packet->popAtFront<UdpHeader>();
+    if (packet->getDataLength() == b(0)) {
+        EV_WARN << "Dropping empty UDP payload before Dymo decode: packetName = " << packet->getName()
+                << ", totalLength = " << packet->getTotalLength() << endl;
+        delete packet;
+        return;
+    }
     processDymoPacket(packet, packet->peekDataAt<DymoPacket>(b(0), packet->getDataLength()));
     delete packet;
 }
@@ -486,6 +516,8 @@ void Dymo::processDymoPacket(Packet *packet, const Ptr<const DymoPacket>& dymoPa
         processRreq(packet, rreq);
     else if (auto rrep = dynamicPtrCast<const Rrep>(dymoPacketCopy))
         processRrep(packet, rrep);
+    else if (auto rrepAck = dynamicPtrCast<const RrepAck>(dymoPacketCopy))
+        processRrepAck(packet, rrepAck);
     else if (auto rerr = dynamicPtrCast<const Rerr>(dymoPacketCopy))
         processRerr(packet, rerr);
     else
@@ -507,15 +539,22 @@ bool Dymo::permissibleRteMsg(Packet *packet, const Ptr<const RteMsg>& rteMsg)
     //    5.4. AODVv2 Packet Header Fields and Information Elements
     //    If a packet is received with a value other than 255, any AODVv2
     //    message contained in the packet MUST be disregarded by AODVv2.
-    if (packet->getTag<HopLimitInd>()->getHopLimit() != 255)
+    if (packet->getTag<HopLimitInd>()->getHopLimit() != 255) {
+        EV_INFO << "Discarding AODVv2 message received from a non-adjacent router because IP hop limit != 255" << endl;
         return false;
+    }
     // 2. If the RteMsg.<msg-hop-limit> is equal to 0, then the message is disregarded.
-    if (rteMsg->getHopLimit() == 0)
+    if (rteMsg->getHopLimit() == 0) {
+        EV_INFO << "Discarding AODVv2 message because msg-hop-limit is already zero" << endl;
         return false;
+    }
     // 3. If the RteMsg.<msg-hop-count> is present, and RteMsg.<msg-hop-
     //    count> >= MAX_HOPCOUNT, then the message is disregarded.
-    if (rteMsg->getHopCount() >= maxHopCount)
+    if (rteMsg->getHopCount() >= maxHopCount) {
+        EV_INFO << "Discarding AODVv2 message because msg-hop-count reached MAX_HOPCOUNT: hopCount = "
+                << rteMsg->getHopCount() << ", maxHopCount = " << maxHopCount << endl;
         return false;
+    }
     // 4. HandlingRtr examines the RteMsg to ascertain that it contains the
     //    required information: TargNode.Addr, OrigNode.Addr,
     //    RteMsg_Gen.Metric and RteMsg_Gen.SeqNum.  If the required
@@ -541,7 +580,8 @@ bool Dymo::permissibleRteMsg(Packet *packet, const Ptr<const RteMsg>& rteMsg)
     // 7. If MAX_METRIC[RteMsg.MetricType] <= (RteMsg_Gen.Metric +
     //    Cost(L)), where 'L' is the incoming link, the RteMsg is
     //    disregarded.
-    // TODO implement
+    // Only HOP_COUNT is implemented here, so the hop-count ceiling acts as the
+    // practical MAX_METRIC check.
     return true;
 }
 
@@ -576,13 +616,19 @@ void Dymo::processRteMsg(Packet *packet, const Ptr<const RteMsg>& rteMsg)
     //      for sending protocol messages or packet forwarding
     //    Unless HandlingRtr is prepared to send an updated RteMsg, it
     //    halts processing.  Otherwise, processing continues as follows.
-    // TODO why is this here and how could we halt here?
     // 4. HandlingRtr MUST decrement RteMsg.<msg-hop-limit>.  If
     //    RteMsg.<msg-hop-limit> is then zero (0), no further action is taken.
+    // Keep the mutation explicit so the logs make it obvious when a message is
+    // about to be forwarded further.
+    const int oldHopLimit = rteMsg->getHopLimit();
+    const int oldHopCount = rteMsg->getHopCount();
     // KLUDGE constPtrCast<RteMsg>(rteMsg)
-    constPtrCast<RteMsg>(rteMsg)->setHopLimit(rteMsg->getHopLimit() - 1);
+    constPtrCast<RteMsg>(rteMsg)->setHopLimit(oldHopLimit - 1);
     // 5. HandlingRtr MUST increment RteMsg.<msg-hop-count>.
-    constPtrCast<RteMsg>(rteMsg)->setHopCount(rteMsg->getHopCount() + 1);
+    constPtrCast<RteMsg>(rteMsg)->setHopCount(oldHopCount + 1);
+    EV_INFO << "Updated RteMsg forwarding state: hopLimit " << oldHopLimit << " -> "
+            << (oldHopLimit - 1) << ", hopCount " << oldHopCount << " -> "
+            << (oldHopCount + 1) << endl;
 }
 
 b Dymo::computeRteMsgLength(const Ptr<RteMsg>& rteMsg)
@@ -786,7 +832,6 @@ const Ptr<Rrep> Dymo::createRrep(const Ptr<const RteMsg>& rteMsg)
 
 const Ptr<Rrep> Dymo::createRrep(const Ptr<const RteMsg>& rteMsg, IRoute *route)
 {
-    DymoRouteData *routeData = check_and_cast<DymoRouteData *>(route->getProtocolData());
     auto rrep = makeShared<Rrep>(); // TODO "RREP");
     AddressBlock& originatorNode = rrep->getOriginatorNodeForUpdate();
     AddressBlock& targetNode = rrep->getTargetNodeForUpdate();
@@ -813,11 +858,24 @@ const Ptr<Rrep> Dymo::createRrep(const Ptr<const RteMsg>& rteMsg, IRoute *route)
     //    rules of RFC 5444 AddrBlk encoding.
     // TODO implement
     // 8. RREP.MetricType[TargNode] := Route[TargNode].MetricType
-    targetNode.setHasMetricType(true);
-    targetNode.setMetricType(routeData->getMetricType());
     // 9. RREP.Metric[TargNode] := Route[TargNode].Metric
-    targetNode.setHasMetric(true);
-    targetNode.setMetric(route->getMetric());
+    // When the local node is the target and sends a multicast RREP, there is no
+    // unicast route object to consult here. In that case the local target is a
+    // zero-cost self route, so we advertise a zero metric and HOP_COUNT.
+    if (route != nullptr) {
+        DymoRouteData *routeData = check_and_cast<DymoRouteData *>(route->getProtocolData());
+        targetNode.setHasMetricType(true);
+        targetNode.setMetricType(routeData->getMetricType());
+        targetNode.setHasMetric(true);
+        targetNode.setMetric(route->getMetric());
+    }
+    else {
+        EV_INFO << "Creating RREP without a unicast route; advertising zero-cost metric for the local target" << endl;
+        targetNode.setHasMetricType(true);
+        targetNode.setMetricType(HOP_COUNT);
+        targetNode.setHasMetric(true);
+        targetNode.setMetric(0);
+    }
     // 10. <msg-hop-limit> SHOULD be set to RteMsg.<msg-hop-count>.
     rrep->setHopLimit(rteMsg->getHopCount());
     // 11. IP.DestinationAddr := Route[OrigNode].NextHop
@@ -842,6 +900,73 @@ void Dymo::sendRrep(const Ptr<Rrep>& rrep, IRoute *route)
     rrep->setChunkLength(computeRrepLength(rrep));
     EV_DETAIL << "Sending unicast RREP: originator = " << originator << ", target = " << target << ", nextHop = " << nextHop << endl;
     sendDymoPacket(rrep, route->getInterface(), nextHop, 0);
+}
+
+void Dymo::sendRrepAck(const L3Address& nextHop, const NetworkInterface *networkInterface, bool request)
+{
+    // AODVv2 uses the Route Reply Acknowledgement exchange to confirm that a
+    // unicast RREP traversed a bidirectional link.
+    // NOTE: We keep the phase bit in the generated message as a compact bool:
+    // true = request, false = response. The packet name remains useful for
+    // debug output, but the logic below no longer depends on it.
+    auto rrepAck = makeShared<RrepAck>();
+    rrepAck->setAck(request);
+    // A zero-length chunk is rejected by INET's packet/chunk machinery.
+    // Keep the ACK message non-empty so it can be serialized and forwarded
+    // like a normal control packet.
+    rrepAck->setChunkLength(b(8));
+    if (request)
+        pendingRrepAckRequests.insert(nextHop);
+
+    Packet *udpPacket = new Packet(request ? "RrepAckRequest" : "RrepAckResponse");
+    auto udpHeader = makeShared<UdpHeader>();
+    udpPacket->addTag<PacketProtocolTag>()->setProtocol(&Protocol::manet);
+    udpHeader->setSourcePort(DYMO_UDP_PORT);
+    udpHeader->setDestinationPort(DYMO_UDP_PORT);
+    udpHeader->setCrcMode(CRC_DISABLED);
+    udpPacket->addTag<DispatchProtocolReq>()->setProtocol(addressType->getNetworkProtocol());
+    if (networkInterface)
+        udpPacket->addTag<InterfaceReq>()->setInterfaceId(networkInterface->getInterfaceId());
+    auto addresses = udpPacket->addTag<L3AddressReq>();
+    addresses->setSrcAddress(getSelfAddress());
+    addresses->setDestAddress(nextHop);
+    udpPacket->addTag<HopLimitReq>()->setHopLimit(255);
+    udpPacket->insertAtFront(udpHeader);
+    udpPacket->insertAtBack(rrepAck);
+    EV_INFO << (request ? "Sending RREP_ACK request" : "Sending RREP_ACK response")
+            << ": nextHop = " << nextHop
+            << ", ackFlag = " << rrepAck->getAck()
+            << ", chunkLength = " << rrepAck->getChunkLength() << endl;
+    scheduleJitterTimerPacket(udpPacket, 0);
+}
+
+void Dymo::processRrepAck(Packet *packet, const Ptr<const RrepAck>& rrepAck)
+{
+    const L3Address& srcAddr = packet->getTag<L3AddressInd>()->getSrcAddress();
+    const bool isRequest = rrepAck->getAck();
+    EV_INFO << "Processing RREP_ACK: src = " << srcAddr
+            << ", ackFlag = " << isRequest
+            << ", packetName = " << packet->getName() << endl;
+
+    if (isRequest) {
+        // A received request means the neighbor wants a bidirectional-link
+        // confirmation. Reply immediately and stop there; the response should
+        // not trigger another response.
+        NetworkInterface *incomingInterface = interfaceTable->getInterfaceById(packet->getTag<InterfaceInd>()->getInterfaceId());
+        EV_INFO << "RREP_ACK request received, replying to nextHop = " << srcAddr << endl;
+        sendRrepAck(srcAddr, incomingInterface, false);
+    }
+    else {
+        // Response completes the local confirmation path.
+        auto it = pendingRrepAckRequests.find(srcAddr);
+        if (it != pendingRrepAckRequests.end()) {
+            EV_INFO << "RREP_ACK confirmed bidirectional reachability with nextHop = " << srcAddr << endl;
+            pendingRrepAckRequests.erase(it);
+        }
+        else {
+            EV_INFO << "Ignoring unexpected RREP_ACK response from nextHop = " << srcAddr << endl;
+        }
+    }
 }
 
 void Dymo::processRrep(Packet *packet, const Ptr<const Rrep>& rrepIncoming)
@@ -898,10 +1023,24 @@ void Dymo::processRrep(Packet *packet, const Ptr<const Rrep>& rrepIncoming)
                 sendRrep(rrepOutgoing);
             else {
                 IRoute *route = routingTable->findBestMatchingRoute(originator);
-                if (route)
+                if (route && route->getInterface() != nullptr && !route->getNextHopAsGeneric().isUnspecified()) {
+                    const L3Address& nextHop = route->getNextHopAsGeneric();
                     sendRrep(rrepOutgoing, route);
-                else
+                    // The AODVv2 RREP_ACK exchange is used to confirm that the
+                    // unicast path to the next hop is bidirectional before we
+                    // continue relying on it for data forwarding.
+                    if (!pendingRrepAckRequests.count(nextHop)) {
+                        sendRrepAck(nextHop, route->getInterface(), true);
+                    }
+                    else {
+                        EV_INFO << "Skipping duplicate RREP_ACK request for already pending nextHop = "
+                                << nextHop << endl;
+                    }
+                }
+                else if (route == nullptr)
                     EV_WARN << "No route found toward originator, dropping RREP: originator = " << originator << ", target = " << target << endl;
+                else
+                    EV_WARN << "Route toward originator exists but has no interface, dropping RREP: originator = " << originator << ", target = " << target << endl;
             }
         }
     }
@@ -949,6 +1088,14 @@ void Dymo::sendRerr(const Ptr<Rerr>& rerr)
     rerr->setChunkLength(computeRerrLength(rerr));
     EV_DETAIL << "Sending RERR: unreachableNodeCount = " << rerr->getUnreachableNodeArraySize() << endl;
     sendDymoPacket(rerr, nullptr, addressType->getLinkLocalManetRoutersMulticastAddress(), 0);
+}
+
+void Dymo::sendRerr(const Ptr<Rerr>& rerr, const NetworkInterface *networkInterface, const L3Address& nextHop)
+{
+    rerr->setChunkLength(computeRerrLength(rerr));
+    EV_INFO << "Sending directed RERR: unreachableNodeCount = " << rerr->getUnreachableNodeArraySize()
+            << ", nextHop = " << nextHop << endl;
+    sendDymoPacket(rerr, networkInterface, nextHop, 0);
 }
 
 void Dymo::sendRerrForUndeliverablePacket(const L3Address& destination)
@@ -1010,7 +1157,10 @@ void Dymo::sendRerrForBrokenLink(const NetworkInterface *networkInterface, const
         if (route->getSource() == this) {
             DymoRouteData *routeData = check_and_cast<DymoRouteData *>(route->getProtocolData());
             DymoRouteState routeState = getRouteState(routeData);
-            if (routeState != BROKEN && route->getInterface() == networkInterface && route->getNextHopAsGeneric() == nextHop) {
+            // Route interfaces are expected here, but keep the guard explicit so
+            // the broken-link path does not crash on partially initialized routes.
+            if (routeState != BROKEN && route->getInterface() != nullptr &&
+                route->getInterface() == networkInterface && route->getNextHopAsGeneric() == nextHop) {
                 EV_DETAIL << "Marking route as broken: " << route << endl;
                 // TODO delete route, but save its data for later update
 //                route->setEnabled(false);
@@ -1069,6 +1219,7 @@ void Dymo::processRerr(Packet *packet, const Ptr<const Rerr>& rerrIncoming)
                     if (unreachableAddress.isUnicast() &&
                         unreachableAddress == route->getDestinationAsGeneric() &&
                         route->getNextHopAsGeneric() == srcAddr &&
+                        route->getInterface() != nullptr &&
                         route->getInterface()->getInterfaceId() == incomingIfTag->getInterfaceId() &&
                         (!addressBlock.getHasSequenceNumber() || routeData->getSequenceNumber() <= addressBlock.getSequenceNumber()))
                     {
@@ -1094,30 +1245,34 @@ void Dymo::processRerr(Packet *packet, const Ptr<const Rerr>& rerrIncoming)
             // RERR to upstream routers, HandlingRtr MUST discard the RERR, and no
             // further action is taken.
             // Otherwise, Msg.<msg-hop-limit> is decremented by one (1) and
-
-            //mdt
             if (rerrIncoming->getHopLimit() > 1) {
+                // Only forward the broken-route information while the hop-limit
+                // still allows another hop. The old code created and sent a RERR
+                // unconditionally, which generated useless control traffic at the
+                // end of the propagation chain.
                 auto rerrOutgoing = createRerr(unreachableAddresses);
                 rerrOutgoing->setHopLimit(rerrIncoming->getHopLimit() - 1);
-                // processing continues as follows:
-                // o If precursor lists are (optionally) maintained, the outgoing RERR
+                // The draft prefers precursor-based forwarding or, if that is not
+                // available, directed delivery toward the packet source. This
+                // implementation does not yet maintain precursor lists or the
+                // explicit PktSource TLV, so we approximate that behavior with
+                // the best available route toward the sender of the received RERR.
+                IRoute *routeToSource = routingTable->findBestMatchingRoute(srcAddr);
+                DymoRouteData *routeDataToSource = routeToSource ? dynamic_cast<DymoRouteData *>(routeToSource->getProtocolData()) : nullptr;
+                if (routeToSource && routeToSource->getInterface() != nullptr &&
+                    !routeToSource->getNextHopAsGeneric().isUnspecified() &&
+                    !(routeDataToSource && routeDataToSource->getBroken())) {
+                    EV_INFO << "Forwarding RERR toward upstream neighbor via route to src = " << srcAddr << endl;
+                    sendRerr(rerrOutgoing, routeToSource->getInterface(), routeToSource->getNextHopAsGeneric());
+                }
+                else {
+                    EV_INFO << "No route to upstream sender of RERR; falling back to multicast forwarding" << endl;
+                    sendRerr(rerrOutgoing);
+                }
             }
-            //
-
-            auto rerrOutgoing = createRerr(unreachableAddresses);
-            rerrOutgoing->setHopLimit(rerrIncoming->getHopLimit() - 1);
-            // processing continues as follows:
-            // o If precursor lists are (optionally) maintained, the outgoing RERR
-            //   SHOULD be sent to the active precursors of the broken route as
-            //   specified in Section 13.3.
-            // o Otherwise, if the incoming RERR message was received at the LL-
-            //   MANET-Routers [RFC5498] multicast address, the outgoing RERR
-            //   SHOULD also be sent to LL-MANET-Routers.
-            // o Otherwise, if the PktSource MsgTLV is present, and HandlingRtr has
-            //   a Route to PktSource.Addr, then HandlingRtr MUST send the outgoing
-            //   RERR to Route[PktSource.Addr].NextHop.
-            // o Otherwise, the outgoing RERR MUST be sent to LL-MANET-Routers.
-            sendRerr(rerrOutgoing);
+            else {
+                EV_INFO << "RERR hop limit exhausted; not forwarding broken-route information further" << endl;
+            }
         }
     }
 }
@@ -1180,6 +1335,12 @@ void Dymo::updateRoutes(Packet *packet, const Ptr<const RteMsg>& rteMsg, const A
         // we don't need to manage routes for our own address
         return;
     else {
+        NetworkInterface *incomingInterface = interfaceTable->getInterfaceById(packet->getTag<InterfaceInd>()->getInterfaceId());
+        const double incomingLinkCost = getLinkCost(incomingInterface, addressBlock.getMetricType());
+        const double incomingMetric = addressBlock.getMetric() + incomingLinkCost;
+        EV_INFO << "Evaluating route advertisement for address = " << address
+                << ", seqNum = " << addressBlock.getSequenceNumber()
+                << ", incomingMetric = " << incomingMetric << endl;
         // 6.1. Evaluating Incoming Routing Information
         // HandRtr searches its route table to see if there is a route table
         // entry with the same MetricType of the RteMsg, matching RteMsg.Addr.
@@ -1199,9 +1360,10 @@ void Dymo::updateRoutes(Packet *packet, const Ptr<const RteMsg>& rteMsg, const A
         // in RteMsg against the already stored routing information in the route table
         // entry (Route) for RteMsg.Addr, as described below.
         if (!route) {
-            IRoute *route = createRoute(packet, rteMsg, addressBlock);
-            EV_DETAIL << "Adding new route: " << route << endl;
-            routingTable->addRoute(route);
+            IRoute *newRoute = createRoute(packet, rteMsg, addressBlock);
+            newRoute->setMetric(incomingMetric);
+            EV_INFO << "Adding new route: " << newRoute << endl;
+            routingTable->addRoute(newRoute);
         }
         else {
             DymoRouteData *routeData = check_and_cast<DymoRouteData *>(route->getProtocolData());
@@ -1211,15 +1373,15 @@ void Dymo::updateRoutes(Packet *packet, const Ptr<const RteMsg>& rteMsg, const A
             // [(RteMsg.Metric < Route.Metric) OR
             // ((Route.Broken == TRUE) && LoopFree (RteMsg, Route))]}    if
             if ((addressBlock.getSequenceNumber() > routeData->getSequenceNumber()) ||
-                (addressBlock.getSequenceNumber() == routeData->getSequenceNumber() && addressBlock.getMetric() < route->getMetric()) ||
-                (routeData->getBroken() && isLoopFree(rteMsg, route)))
+                (addressBlock.getSequenceNumber() == routeData->getSequenceNumber() && incomingMetric < route->getMetric()) ||
+                (routeData->getBroken() && isLoopFree(rteMsg, addressBlock, route)))
             {
                 // it's more recent, or it's not stale and is shorter, or it can safely repair a broken route
                 // TODO should we simply update the route instead? only if the route change notification is sent exactly once
                 routingTable->removeRoute(route);
-                EV_DETAIL << "Updating existing route: " << route << endl;
+                EV_INFO << "Updating existing route: " << route << endl;
                 updateRoute(packet, rteMsg, addressBlock, route);
-                EV_DETAIL << "Route updated: " << route << endl;
+                EV_INFO << "Route updated: " << route << endl;
                 routingTable->addRoute(route);
             }
         }
@@ -1265,8 +1427,11 @@ void Dymo::updateRoute(Packet *packet, const Ptr<const RteMsg>& rteMsg, const Ad
         routeData->setMetricType(addressBlock.getMetricType());
     else
         routeData->setMetricType(HOP_COUNT);
-    // Route.Metric := RteMsg.Metric
-    route->setMetric(addressBlock.getMetric());
+    // Route.Metric := RteMsg.Metric + Cost(L)
+    // Only HOP_COUNT is supported in this code path, so the incremental cost is
+    // a single hop. Storing the cumulative metric keeps route ranking and RREP
+    // generation aligned with the learned path cost.
+    route->setMetric(addressBlock.getMetric() + getLinkCost(networkInterface, routeData->getMetricType()));
     // Route.LastUsed := Current_Time
     routeData->setLastUsed(simTime());
     // If RteMsg.VALIDITY_TIME is not included, then Route.ExpirationTime := MAXTIME, otherwise Route.ExpirationTime := Current_Time + RteMsg.VALIDITY_TIME
@@ -1289,10 +1454,23 @@ int Dymo::getLinkCost(const NetworkInterface *networkInterface, DymoMetricType m
     }
 }
 
-bool Dymo::isLoopFree(const Ptr<const RteMsg>& rteMsg, IRoute *route)
+bool Dymo::isLoopFree(const Ptr<const RteMsg>& rteMsg, const AddressBlock& addressBlock, IRoute *route)
 {
-    // TODO implement
-    return true;
+    // AODVv2 loop-free repair is based on the advertised cost versus the
+    // existing route cost. We only implement the hop-count metric here, so the
+    // comparison collapses to a simple cumulative hop count check.
+    const L3Address& originator = rteMsg->getOriginatorNode().getAddress();
+    const L3Address& target = rteMsg->getTargetNode().getAddress();
+    const double advertisedMetric = addressBlock.getMetric() + 1;
+    const double existingMetric = route->getMetric();
+    const bool loopFree = advertisedMetric <= existingMetric;
+    EV_INFO << "Loop-free repair check: originator = " << originator
+            << ", target = " << target
+            << ", destination = " << route->getDestinationAsGeneric()
+            << ", advertisedMetric = " << advertisedMetric
+            << ", existingMetric = " << existingMetric
+            << ", result = " << (loopFree ? "true" : "false") << endl;
+    return loopFree;
 }
 
 //
@@ -1535,6 +1713,7 @@ void Dymo::handleStopOperation(LifecycleOperation *operation)
     for (auto& pkt_timer : packetJitterTimers)
         cancelAndDelete(pkt_timer);
     packetJitterTimers.clear();
+    pendingRrepAckRequests.clear();
 }
 
 void Dymo::handleCrashOperation(LifecycleOperation *operation)
@@ -1549,6 +1728,7 @@ void Dymo::handleCrashOperation(LifecycleOperation *operation)
     for (auto& pkt_timer : packetJitterTimers)
         cancelAndDelete(pkt_timer);
     packetJitterTimers.clear();
+    pendingRrepAckRequests.clear();
 
     //mdt
     // Clear the duplicate detection caches
@@ -1585,4 +1765,3 @@ void Dymo::receiveSignal(cComponent *source, simsignal_t signalID, cObject *obj,
 } // namespace dymo
 
 } // namespace inet
-

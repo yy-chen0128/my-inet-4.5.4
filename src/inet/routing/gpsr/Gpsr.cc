@@ -504,7 +504,10 @@ L3Address Gpsr::findGreedyRoutingNextHop(const L3Address& destination, GpsrOptio
         }
     }
     if (bestNeighbor.isUnspecified()) {
-        EV_DEBUG << "Switching to perimeter routing: destination = " << destination << endl;
+        //mdt
+        //EV_DEBUG << "Switching to perimeter routing: destination = " << destination << endl;
+        EV_ERROR<<"Switching to perimeter routing: destination = " << destination << endl;
+        //
         if (displayBubbles && hasGUI())
             getContainingNode(host)->bubble("Switching to perimeter routing");
         gpsrOption->setRoutingMode(GPSR_PERIMETER_ROUTING);

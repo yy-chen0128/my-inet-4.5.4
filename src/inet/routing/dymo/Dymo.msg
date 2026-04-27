@@ -104,6 +104,7 @@ class Rrep extends RteMsg {
 // Dymo RREP ACK packet
 //
 class RrepAck extends DymoPacket {
+    bool ack = false; // true = RREP_ACK request, false = RREP_ACK response
 }
 
 //
