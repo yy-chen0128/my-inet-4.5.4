@@ -1666,6 +1666,17 @@ INetfilter::IHook::Result Dymo::ensureRouteForDatagram(Packet *datagram)
     if (destination.isMulticast() || destination.isBroadcast() || routingTable->isLocalAddress(destination))
         return ACCEPT;
     else {
+
+        //mdt
+        std::string pkname = datagram->getName();
+        std::string lowerName = pkname;
+        std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                       [](unsigned char c){ return std::tolower(c); });
+        if (lowerName.find("icmp") != std::string::npos) {//icmp error
+            return INetfilter::IHook::ACCEPT;
+        }
+        //
+
         EV_DETAIL << "Finding route: source = " << source << ", destination = " << destination << endl;
         IRoute *route = routingTable->findBestMatchingRoute(destination);
         DymoRouteData *routeData = route ? dynamic_cast<DymoRouteData *>(route->getProtocolData()) : nullptr;

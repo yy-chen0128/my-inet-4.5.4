@@ -404,6 +404,12 @@ WirelessSignal *Radio::createSignal(Packet *packet) const
 
 void Radio::startReception(cMessage *timer, IRadioSignal::SignalPart part)
 {
+    //mdt
+    EV_ERROR<< "startReception: timer=" << timer
+                << " id=" << timer->getId()
+                << " name=" << timer->getName()
+                << " part=" << IRadioSignal::getSignalPartName(part) << endl;
+    //
     auto signal = static_cast<WirelessSignal *>(timer->getControlInfo());
     auto arrival = signal->getArrival();
     auto reception = signal->getReception();
@@ -477,6 +483,11 @@ void Radio::endReception(cMessage *timer)
     else{
         EV_INFO << "Reception ended: \x1b[1mignoring\x1b[0m " << (IWirelessSignal *)signal << " " << IRadioSignal::getSignalPartName(part) << " as " << reception << endl;
         //mdt
+        EV_ERROR << "endReception: timer=" << timer
+                << " id=" << timer->getId()
+                << " receptionTimer=" << receptionTimer
+                << " receptionTimerId=" << (receptionTimer ? receptionTimer->getId() : -1)
+                << " signal=" << signal << endl;
         if(timer != receptionTimer){
             EV_ERROR << "Radio::endReception: timer != receptionTimer";
         }
