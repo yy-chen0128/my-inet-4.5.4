@@ -38,6 +38,11 @@ simple Gpsr like IManetRouting
 
         // visualization parameters
         bool displayBubbles = default(false);   // display bubble messages about changes in routing state for packets
+
+        //mdt
+        @signal[ctrlPacketsSent](type=inet::Packet);
+        @statistic[ctrlPacketsSent](title="ctrl Packets Sent"; source=ctrlPacketsSent; record=count,"sum(packetBytes)","vector(packetBytes)"; interpolationmode=none);
+        //
     gates:
         input ipIn;
         output ipOut;

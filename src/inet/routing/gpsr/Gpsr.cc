@@ -235,6 +235,11 @@ void Gpsr::sendBeacon(const Ptr<GpsrBeacon>& beacon)
     udpPacket->addTag<HopLimitReq>()->setHopLimit(255);
     udpPacket->addTag<PacketProtocolTag>()->setProtocol(&Protocol::manet);
     udpPacket->addTag<DispatchProtocolReq>()->setProtocol(addressType->getNetworkProtocol());
+    //mdt
+    if (udpPacket) {
+        emit(ctrlPacketsSentSignal, udpPacket);
+    }
+    //
     sendUdpPacket(udpPacket);
 }
 
